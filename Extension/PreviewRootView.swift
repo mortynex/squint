@@ -33,11 +33,18 @@ final class PreviewRootView: NSView {
     private var noticeBar: NSView?
     private var noticeBarWidth: CGFloat = 0
     private let onOpenInEditor: (() -> Void)?
+    /// How much of the text `layOutMoreText` has laid out, at which width, and the timer that goes on with the rest.
+    private var laidOutLength = 0
+    private var laidOutWidth: CGFloat = -1
+    private var layoutTimer: Timer?
 
     private static let editButtonSize: CGFloat = 28
     private static let editButtonMargin: CGFloat = 10
     private static let noticeBarHeight: CGFloat = 24
     private static let noticeBarMargin: CGFloat = 8
+    /// Text is laid out a chunk of characters at a time, for at most this long before events get their turn.
+    private static let layoutChunk = 8192
+    private static let layoutSlice: CFTimeInterval = 0.008
 
     /// `onOpenInEditor`, when given, adds a small "Open in Squint" button in the top-right corner that calls it.
     init(frame: NSRect, text: String, result: Highlighter.Result?, options: Highlighter.Options, mode: Mode,
@@ -88,6 +95,7 @@ final class PreviewRootView: NSView {
 
     deinit {
         if let monitor = cursorMonitor { NSEvent.removeMonitor(monitor) }
+        layoutTimer?.invalidate()
     }
 
     override var isFlipped: Bool { true }
@@ -281,6 +289,38 @@ final class PreviewRootView: NSView {
         let minSize = NSSize(width: wraps ? 0 : content.width, height: content.height)
         if textView.minSize != minSize {
             textView.minSize = minSize
+            textView.sizeToFit()
+        }
+        // Wrapped text is laid out anew when its width changes.
+        if wraps, content.width != laidOutWidth { laidOutLength = 0 }
+        laidOutWidth = content.width
+        layOutMoreText()
+    }
+
+    /// Lays out the text that hasn't been shown yet, a slice at a time. The layout manager lays out only what is
+    /// shown and estimates the height of the rest, and its estimate can be half the real height: scrolling down then
+    /// stopped at that false end, and only went on with a new gesture, after the text view had grown a little. With
+    /// everything laid out the height is exact. A short file is done in the first slice, before it's first drawn.
+    private func layOutMoreText() {
+        guard let layoutManager = textView.layoutManager, let length = textView.textStorage?.length,
+              laidOutLength < length else { return }
+        let deadline = CACurrentMediaTime() + Self.layoutSlice
+        repeat {
+            let range = NSRange(location: laidOutLength, length: min(Self.layoutChunk, length - laidOutLength))
+            layoutManager.ensureLayout(forCharacterRange: range)
+            laidOutLength = NSMaxRange(range)
+        } while laidOutLength < length && CACurrentMediaTime() < deadline
+        if laidOutLength < length {
+            guard layoutTimer == nil else { return }
+            let timer = Timer(timeInterval: 0, repeats: true) { [weak self] timer in
+                if let self { self.layOutMoreText() } else { timer.invalidate() }
+            }
+            // Common modes, so it also goes on while the preview is being scrolled.
+            RunLoop.main.add(timer, forMode: .common)
+            layoutTimer = timer
+        } else {
+            layoutTimer?.invalidate()
+            layoutTimer = nil
             textView.sizeToFit()
         }
     }
