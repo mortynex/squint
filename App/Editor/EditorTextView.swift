@@ -2,7 +2,7 @@ import AppKit
 
 /// The code editor's text view: VS Code-like editing behaviour on top of NSTextView (TextKit 1).
 /// Line-based commands live in EditorCommands.swift, multiple cursors in MultiCursor.swift.
-final class EditorTextView: NSTextView, NSTextStorageDelegate {
+final class EditorTextView: CodeTextView, NSTextStorageDelegate {
     // MARK: Configuration
 
     var palette = Palette(ui: [:], isDark: false) { didSet { applyPalette() } }
@@ -80,7 +80,6 @@ final class EditorTextView: NSTextView, NSTextStorageDelegate {
         smartInsertDeleteEnabled = false
         drawsBackground = false
         textContainerInset = NSSize(width: 4, height: 8)
-        layoutManager?.allowsNonContiguousLayout = true
         isVerticallyResizable = true
         minSize = .zero
         maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
@@ -503,6 +502,8 @@ final class EditorTextView: NSTextView, NSTextStorageDelegate {
     // MARK: - Selection tracking
 
     override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
+        // The selection's line is highlighted and usually scrolled to, which needs its layout.
+        if let last = ranges.last?.rangeValue { (layoutManager as? SelectionLayoutManager)?.willShowText(at: NSMaxRange(last)) }
         if !isApplyingCarets, !carets.isEmpty {
             carets = []
             setNeedsDisplay(visibleRect)

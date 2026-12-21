@@ -1323,6 +1323,88 @@ if ProcessInfo.processInfo.environment["PROFILE"] != nil {
     }
 }
 
+test("all of a long text gets laid out: the text view is as tall as the text, and stays where it is scrolled to") {
+    // The height the text needs, from a separate complete layout of the same text.
+    func realHeight(_ h: Harness) -> CGFloat {
+        let storage = NSTextStorage(attributedString: h.tv.textStorage!)
+        let layout = NSLayoutManager()
+        storage.addLayoutManager(layout)
+        let container = NSTextContainer(size: h.tv.textContainer!.size)
+        container.lineFragmentPadding = h.tv.textContainer!.lineFragmentPadding
+        layout.addTextContainer(container)
+        layout.ensureLayout(for: container)
+        return max(ceil(layout.usedRect(for: container).height + 2 * h.tv.textContainerInset.height), h.editor.scrollView.contentView.bounds.height)
+    }
+    func laidOut(_ h: Harness) -> Bool { waitUntil(30) { !(h.tv.layoutManager as! SelectionLayoutManager).isLayingOut } }
+    func checkHeight(_ h: Harness, _ what: String) {
+        check(laidOut(h), "\(what): layout didn't finish")
+        check(abs(h.tv.frame.height - realHeight(h)) < 1.5, "\(what): the text view is \(h.tv.frame.height) tall, the text \(realHeight(h))")
+    }
+    func topCharacter(_ h: Harness) -> Int {
+        let lm = h.tv.layoutManager!
+        let y = h.editor.scrollView.contentView.bounds.minY - h.tv.textContainerOrigin.y + 2
+        return lm.characterIndexForGlyph(at: lm.glyphIndex(for: NSPoint(x: 5, y: y), in: h.tv.textContainer!))
+    }
+    func scroll(_ h: Harness, to fraction: CGFloat) {
+        let clip = h.editor.scrollView.contentView
+        clip.scroll(to: NSPoint(x: 0, y: ((h.tv.frame.height - clip.bounds.height) * fraction).rounded()))
+        h.editor.scrollView.reflectScrolledClipView(clip)
+    }
+    // Lines of very different lengths, long ones first: AppKit's estimate for text it hasn't laid out is far off.
+    var text = ""
+    var seed: UInt64 = 7
+    for i in 0..<6_000 {
+        seed = seed &* 6364136223846793005 &+ 1442695040888963407
+        let words = i < 300 ? 30 : Int(seed >> 60)
+        text += "const value\(i) = [" + String(repeating: "item, ", count: words) + "last]\n"
+    }
+    for (name, wrap) in [("long.txt", false), ("long.txt", true), ("long.ts", false)] {
+        let what = "\(name)\(wrap ? ", wrapped" : "")"
+        let h = Harness(text, name: name)
+        if wrap { h.editor.setWrapping(true); h.editor.view.layoutSubtreeIfNeeded() }
+        h.editor.finishHighlighting()
+        checkHeight(h, "\(what), opened")
+        if !wrap {
+            let width = h.tv.frame.width
+            check(width > 900 && width < 5000, "\(what): the text view is \(width) wide")
+        }
+        // Edits: a line near the top, many lines at once, and a line at the end.
+        h.tv.setSelectedRange(NSRange(location: 400, length: 0))
+        h.tv.insertNewline(nil)
+        checkHeight(h, "\(what), a new line near the top")
+        h.tv.replace(NSRange(location: 900, length: 0), with: String(repeating: "pasted line of code here\n", count: 3000))
+        checkHeight(h, "\(what), 3000 lines pasted")
+        h.tv.setSelectedRange(NSRange(location: h.tv.nsString.length, length: 0))
+        h.tv.insertNewline(nil)
+        h.type("the end")
+        checkHeight(h, "\(what), a new line at the end")
+        let caret = h.tv.layoutManager!.boundingRect(forGlyphRange: NSRange(location: h.tv.layoutManager!.numberOfGlyphs - 1, length: 1), in: h.tv.textContainer!)
+        check(h.tv.visibleRect.maxY >= caret.maxY, "\(what): the new last line isn't scrolled into view")
+        // All layout is lost while the text is scrolled down (a new theme): the same text stays at the top.
+        h.tv.setSelectedRange(NSRange(location: 0, length: 0))
+        scroll(h, to: 0.6)
+        var top = topCharacter(h)
+        h.editor.applyFontAndTheme()
+        h.editor.view.layoutSubtreeIfNeeded()
+        h.editor.finishHighlighting()
+        checkHeight(h, "\(what), a new theme while scrolled down")
+        equal(topCharacter(h), top, "\(what), a new theme while scrolled down: first visible character")
+        // The same with the text read again from the file.
+        top = topCharacter(h)
+        h.editor.reload(text: h.text, format: TextFormat())
+        h.editor.finishHighlighting()
+        checkHeight(h, "\(what), reloaded while scrolled down")
+        equal(topCharacter(h), top, "\(what), reloaded while scrolled down: first visible character")
+        // And at the top, where the layout is made from the start again.
+        scroll(h, to: 0)
+        h.editor.applyFontAndTheme()
+        h.editor.view.layoutSubtreeIfNeeded()
+        h.editor.finishHighlighting()
+        checkHeight(h, "\(what), a new theme at the top")
+        equal(h.editor.scrollView.contentView.bounds.minY, 0, "\(what), a new theme at the top: scroll position")
+    }
+}
+
 print("\n\(checks) checks, \(failures) failures")
 try? FileManager.default.removeItem(at: scratch)
 exit(failures == 0 ? 0 : 1)

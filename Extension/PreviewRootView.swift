@@ -32,6 +32,7 @@ final class PreviewRootView: NSView {
     private var editButton: NSView?
     private var noticeBar: NSView?
     private var noticeBarWidth: CGFloat = 0
+    private var isFirstLayout = true
     private let onOpenInEditor: (() -> Void)?
 
     private static let editButtonSize: CGFloat = 28
@@ -144,7 +145,6 @@ final class PreviewRootView: NSView {
         textView.allowsUndo = false
         textView.textContainerInset = NSSize(width: 6, height: 12)
         textView.selectedTextAttributes = [.backgroundColor: palette.selection]
-        textView.layoutManager?.allowsNonContiguousLayout = true
         textView.isVerticallyResizable = true
         textView.minSize = .zero
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
@@ -283,8 +283,9 @@ final class PreviewRootView: NSView {
             textView.minSize = minSize
             textView.sizeToFit()
         }
-        // A short file is laid out completely before it's first drawn.
-        (textView.layoutManager as? SelectionLayoutManager)?.layOutRemainingText()
+        // Most files are laid out completely before they're first drawn, and short ones again at every new width.
+        (textView.layoutManager as? SelectionLayoutManager)?.layOutRemainingText(for: isFirstLayout ? SelectionLayoutManager.firstLayoutSlice : SelectionLayoutManager.layoutSlice)
+        isFirstLayout = false
     }
 
     override func viewDidMoveToWindow() {
@@ -366,9 +367,17 @@ final class TextClipView: NSClipView {
     }
 }
 
+/// The base of the preview's and the editor's text views.
+class CodeTextView: NSTextView {
+    /// The inset. AppKit arrives at the same point, but from the extent of all layout made so far, which it may work
+    /// out again (by going through all of it) each time more text has been laid out: that made laying out a long
+    /// text many times slower.
+    override var textContainerOrigin: NSPoint { NSPoint(x: textContainerInset.width, y: textContainerInset.height) }
+}
+
 /// The preview's text view, which leaves `cursorExclusion` (the edit button floating over it) out of its I-beam:
 /// cursor rects overlapping the button's are undefined, and Quick Look's remote view host applies the text view's.
-private final class PreviewTextView: NSTextView {
+private final class PreviewTextView: CodeTextView {
     weak var cursorExclusion: NSView?
 
     private var exclusionRect: NSRect? {
@@ -413,26 +422,65 @@ private final class FirstMouseButton: NSButton {
 /// the whole line fragment: a selected line ending adds one space's width rather than running to the container's edge.
 /// The rects are pixel-aligned, so deselecting never leaves an antialiased sliver of highlight behind.
 ///
-/// It also lays out all of the text, not only what has been shown. AppKit estimates the height of text it hasn't laid
-/// out, and its estimate can be half the real height: scrolling down then stopped at that false end, and only went on
-/// with a new gesture, after the text view had grown a little. So whenever some layout is missing (a new text, an
-/// edit, a new width for wrapped lines) the rest is laid out in short slices between events, and the height is exact.
-/// Very long texts are left to AppKit's estimate: see `completeLayoutLimit`.
-final class SelectionLayoutManager: NSLayoutManager {
+/// It also lays out all of the text, not only what has been shown, so the text view is as tall as the text really
+/// is. AppKit estimates the height of text it hasn't laid out, and its estimate can be half the real height:
+/// scrolling down then stopped at that false end, and only went on with a new gesture, after the text view had grown.
+///
+/// AppKit lays text out in one of two ways, and each is slow where the other is fast:
+/// - Contiguous layout goes from the start in order, which is fastest (about 0.2 s per million characters, whatever
+///   the length). But text can only be shown once layout has reached it, and a new line near the top means laying
+///   out everything after it again.
+/// - Non-contiguous layout lays out any part, with estimates for the rest, so any text can be shown at once and an
+///   edit only costs what it changes. Laying out all of a text this way takes several times longer, and longer
+///   per character the longer the text is.
+/// So a text is laid out contiguously while nothing but its start has to be shown, as when a file has just been
+/// opened; otherwise non-contiguously. Both happen in short slices between events. Once all of the text is laid out,
+/// layout is non-contiguous (which keeps what there is), and only what an edit invalidates is laid out again.
+final class SelectionLayoutManager: NSLayoutManager, NSLayoutManagerDelegate {
     var lineEndWidth: CGFloat = 0
     /// Replaces AppKit's grey selection colour while the text view isn't focused (the editor uses the theme's).
     var inactiveSelectionColor: NSColor?
 
     /// Text is laid out a chunk of characters at a time, for at most this long before events get their turn.
     private static let layoutChunk = 8192
-    private static let layoutSlice: CFTimeInterval = 0.008
-    /// The longest text (in UTF-16 units) that is laid out completely, which takes about 3 s of slices and 120 MB at
-    /// this length. Each chunk takes longer the longer the whole text is, so beyond it the slices would hold up events.
-    static let completeLayoutLimit = 8 * 1024 * 1024
-    /// The text before this has been laid out since layout was last invalidated. (AppKit's own
-    /// `firstUnlaidCharacterIndex` says "all of it" for text that has only estimated layout.)
-    private var laidOutLength = 0
+    static let layoutSlice: CFTimeInterval = 0.008
+    /// How long a text that was just loaded may take before it is first drawn: enough for some 150,000 characters, so
+    /// most files are laid out completely by then.
+    static let firstLayoutSlice: CFTimeInterval = 0.025
+    /// How far past the text laid out so far contiguous layout may have to go at once: some 20 ms of layout every
+    /// time all layout is made again, some 200 ms for once when text further down is shown while it is being made.
+    private static let contiguousReach = 16 * layoutChunk
+    private static let contiguousReachOnce = 128 * layoutChunk
+
+    /// All layout was invalidated, and how to make it again is decided when the next slice starts.
+    private var needsNewLayout = true
+    /// With non-contiguous layout: this much text at the start and at the end has layout, so what is between them
+    /// may not; both are the whole length when all of it has. (AppKit's own `firstUnlaidCharacterIndex` can't be
+    /// trusted there: it says "all of it" for text that only has estimated layout. With contiguous layout it is
+    /// exact, and used.)
+    private var laidOutPrefix = 0
+    private var laidOutSuffix = 0
+    /// More than a little text is being laid out non-contiguously, so the text view is made to fit it at the end.
+    private var fitsAfterLayout = false
+    /// Contiguous layout has just started over: the text view still has the height of the old layout.
+    private var fitsAfterSlice = false
     private var layoutTimer: Timer?
+    /// Whether some text is still waiting to be laid out.
+    var isLayingOut: Bool { layoutTimer != nil }
+    /// Set while AppKit is inside one of the three calls below, whose invalidation is noted when it returns.
+    private var isNotingInvalidation = false
+    /// Set while this class changes how text is laid out, which is no invalidation to note.
+    private var isSwitchingLayout = false
+
+    override init() {
+        super.init()
+        delegate = self
+        // Until the first slice decides: with contiguous layout, anything that asks about text further down (as
+        // `sizeToFit` does) lays out all of the text before it at once.
+        allowsNonContiguousLayout = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
 
     deinit { layoutTimer?.invalidate() }
 
@@ -440,25 +488,59 @@ final class SelectionLayoutManager: NSLayoutManager {
 
     override func processEditing(for textStorage: NSTextStorage, edited editMask: NSTextStorageEditActions, range newCharRange: NSRange,
                                  changeInLength delta: Int, invalidatedRange invalidatedCharRange: NSRange) {
-        super.processEditing(for: textStorage, edited: editMask, range: newCharRange, changeInLength: delta, invalidatedRange: invalidatedCharRange)
-        layoutInvalidated()
+        noting { super.processEditing(for: textStorage, edited: editMask, range: newCharRange, changeInLength: delta, invalidatedRange: invalidatedCharRange) }
+        layoutInvalidated(in: invalidatedCharRange)
     }
 
     override func textContainerChangedGeometry(_ container: NSTextContainer) {
-        super.textContainerChangedGeometry(container)
-        layoutInvalidated()
+        noting { super.textContainerChangedGeometry(container) }
+        layoutInvalidated(in: nil)
     }
 
     override func invalidateLayout(forCharacterRange charRange: NSRange, actualCharacterRange actualCharRange: NSRangePointer?) {
-        super.invalidateLayout(forCharacterRange: charRange, actualCharacterRange: actualCharRange)
-        layoutInvalidated()
+        noting { super.invalidateLayout(forCharacterRange: charRange, actualCharacterRange: actualCharRange) }
+        layoutInvalidated(in: charRange)
     }
 
-    /// Starts over from the top, which costs next to nothing for text that still has its layout. Nothing is laid out
-    /// here: the text may be in the middle of an edit.
-    private func layoutInvalidated() {
-        laidOutLength = 0
-        guard layoutTimer == nil, (textStorage?.length ?? 0) <= Self.completeLayoutLimit else { return }
+    private func noting(_ body: () -> Void) {
+        let was = isNotingInvalidation
+        isNotingInvalidation = true
+        body()
+        isNotingInvalidation = was
+    }
+
+    /// Anything else that invalidates layout (a property of the layout manager, say) is only known by this, which
+    /// AppKit sends when layout that was complete no longer is. It doesn't say how much was invalidated, so all of
+    /// the text is gone through again, which takes no time for text that still has its layout.
+    func layoutManagerDidInvalidateLayout(_ sender: NSLayoutManager) {
+        guard !isNotingInvalidation, !isSwitchingLayout else { return }
+        laidOutPrefix = 0
+        laidOutSuffix = 0
+        scheduleLayout()
+    }
+
+    /// Notes that `range` (all of the text when nil) has lost its layout. Nothing is laid out here: the text may be
+    /// in the middle of an edit.
+    private func layoutInvalidated(in range: NSRange?) {
+        guard !isSwitchingLayout else { return }
+        let length = textStorage?.length ?? 0
+        if let range, let text = textStorage?.mutableString, range.location > 0 || NSMaxRange(range) < length {
+            // Layout is made a paragraph at a time; the neighbouring paragraphs are included to be safe.
+            let start = min(max(0, range.location - 1), length), end = min(NSMaxRange(range) + 1, length)
+            let paragraphs = text.paragraphRange(for: NSRange(location: start, length: max(0, end - start)))
+            laidOutPrefix = min(laidOutPrefix, paragraphs.location)
+            laidOutSuffix = min(laidOutSuffix, length - NSMaxRange(paragraphs))
+        } else {
+            needsNewLayout = true
+            // Contiguous layout would have to be made again up to the visible text before anything else could
+            // happen. (When that is at the start, it is chosen again as the next slice starts.)
+            if !needsLayoutOnlyAtStart { setContiguous(false) }
+        }
+        scheduleLayout()
+    }
+
+    private func scheduleLayout() {
+        guard layoutTimer == nil else { return }
         let timer = Timer(timeInterval: 0, repeats: true) { [weak self] timer in
             if let self { self.layOutRemainingText() } else { timer.invalidate() }
         }
@@ -467,19 +549,121 @@ final class SelectionLayoutManager: NSLayoutManager {
         layoutTimer = timer
     }
 
-    /// Lays out text that has no layout yet, for one slice of time; a timer goes on with what is left after it.
-    func layOutRemainingText() {
-        let length = textStorage?.length ?? 0
-        if laidOutLength < length, length <= Self.completeLayoutLimit {
-            let deadline = CACurrentMediaTime() + Self.layoutSlice
-            repeat {
-                let range = NSRange(location: laidOutLength, length: min(Self.layoutChunk, length - laidOutLength))
-                ensureLayout(forCharacterRange: range)
-                laidOutLength = NSMaxRange(range)
-            } while laidOutLength < length && CACurrentMediaTime() < deadline
-            if laidOutLength < length { return }
-            firstTextView?.sizeToFit()
+    /// Whether layout is only needed at the start of the text for now, which is where contiguous layout begins: the
+    /// text is scrolled to the top, and so is the insertion point (whose line the editor highlights, on screen or
+    /// not; a text view that can't be edited has none, and its selection starts out at the end of the text).
+    private var needsLayoutOnlyAtStart: Bool {
+        guard let view = firstTextView else { return true }
+        let visible = view.visibleRect
+        return visible.minY <= visible.height && (!view.isEditable || NSMaxRange(view.selectedRange()) <= Self.contiguousReach)
+    }
+
+    /// To be called before text at `index` is shown or selected. Contiguous layout would first lay out all text
+    /// before it, at once, so when that is a lot, layout goes on non-contiguously instead (which keeps what there
+    /// is): the text is shown right away, with estimates for what comes before it until that is laid out too.
+    func willShowText(at index: Int) {
+        guard !allowsNonContiguousLayout else { return }
+        let first = firstUnlaidCharacterIndex()
+        guard index > first + Self.contiguousReachOnce else { return }
+        setContiguous(false)
+        laidOutPrefix = first
+        laidOutSuffix = 0
+        fitsAfterLayout = true
+        scheduleLayout()
+    }
+
+    private func setContiguous(_ contiguous: Bool) {
+        // Going back to contiguous layout discards all layout, so it is only done when there is none to keep.
+        guard allowsNonContiguousLayout == contiguous else { return }
+        isSwitchingLayout = true
+        allowsNonContiguousLayout = !contiguous
+        isSwitchingLayout = false
+    }
+
+    /// Gives the text view a new text container like the one it has. After layout was invalidated, AppKit goes
+    /// through all of the layout made so far each time more text is laid out in the same container, so that laying
+    /// a long text out again took several times longer than the first time; a new container is as fast as then.
+    /// Layout starts over with it, which is when this is called. The selection and the colours stay.
+    private func replaceTextContainer() {
+        guard let view = firstTextView, let old = view.textContainer else { return }
+        let container = NSTextContainer(size: old.size)
+        container.widthTracksTextView = old.widthTracksTextView
+        container.heightTracksTextView = old.heightTracksTextView
+        container.lineFragmentPadding = old.lineFragmentPadding
+        container.lineBreakMode = old.lineBreakMode
+        container.maximumNumberOfLines = old.maximumNumberOfLines
+        container.exclusionPaths = old.exclusionPaths
+        let clip = view.enclosingScrollView?.contentView
+        let origin = clip?.bounds.origin
+        isSwitchingLayout = true
+        view.replaceTextContainer(container)
+        isSwitchingLayout = false
+        // The text view may have got another height on the way, and been scrolled for it.
+        if let clip, let origin, clip.bounds.origin != origin {
+            clip.scroll(to: origin)
+            view.enclosingScrollView?.reflectScrolledClipView(clip)
         }
+    }
+
+    /// Makes the text view fit the text laid out so far. (AppKit does that itself as text is laid out; this is for
+    /// right after layout was asked for.)
+    func fitTextView() {
+        guard let view = firstTextView, let container = view.textContainer else { return }
+        if allowsNonContiguousLayout {
+            view.sizeToFit()
+        } else {
+            // `sizeToFit` would lay out the rest of the text first.
+            let used = usedRect(for: container), inset = view.textContainerInset
+            view.setConstrainedFrameSize(NSSize(width: ceil(used.maxX) + 2 * inset.width, height: ceil(used.maxY) + 2 * inset.height))
+        }
+    }
+
+    /// Lays out text that has no layout yet, for `duration`; a timer goes on with what is left after it.
+    func layOutRemainingText(for duration: CFTimeInterval = SelectionLayoutManager.layoutSlice) {
+        let length = textStorage?.length ?? 0
+        if needsNewLayout {
+            needsNewLayout = false
+            let contiguous = needsLayoutOnlyAtStart
+            setContiguous(contiguous)
+            if contiguous { replaceTextContainer() }
+            laidOutPrefix = 0
+            laidOutSuffix = 0
+            fitsAfterLayout = true
+            fitsAfterSlice = contiguous
+        }
+        let start = CACurrentMediaTime()
+        if !allowsNonContiguousLayout {
+            var first = firstUnlaidCharacterIndex()
+            while first < length {
+                ensureLayout(forCharacterRange: NSRange(location: first, length: min(Self.layoutChunk, length - first)))
+                let next = firstUnlaidCharacterIndex()
+                // No progress means there is nowhere to lay text out (no container, or one without a size yet).
+                if next <= first { break }
+                first = next
+                if first < length && CACurrentMediaTime() - start >= duration {
+                    // From here on AppKit makes the text view taller as the layout grows. It is only as tall as
+                    // the layout so far, so it can't be scrolled to text that would have to be laid out at once.
+                    if fitsAfterSlice { fitTextView() }
+                    fitsAfterSlice = false
+                    return
+                }
+            }
+            setContiguous(false)
+        } else if laidOutPrefix + laidOutSuffix < length {
+            if length - laidOutPrefix - laidOutSuffix > Self.contiguousReach { fitsAfterLayout = true }
+            while laidOutPrefix + laidOutSuffix < length {
+                let range = NSRange(location: laidOutPrefix, length: min(Self.layoutChunk, length - laidOutSuffix - laidOutPrefix))
+                ensureLayout(forCharacterRange: range)
+                laidOutPrefix = NSMaxRange(range)
+                if laidOutPrefix + laidOutSuffix < length && CACurrentMediaTime() - start >= duration { return }
+            }
+        }
+        laidOutPrefix = length
+        laidOutSuffix = length
+        // After a small edit AppKit has made the text view fit the text itself. Doing it once more for every
+        // keystroke would be felt in a long text: it goes through all of the layout.
+        if fitsAfterLayout { fitTextView() }
+        fitsAfterLayout = false
         layoutTimer?.invalidate()
         layoutTimer = nil
     }

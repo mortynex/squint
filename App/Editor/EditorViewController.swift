@@ -206,6 +206,14 @@ final class EditorViewController: NSViewController, NSTextViewDelegate {
 
     /// Shows `text` for editing. `language` overrides detection.
     func load(text: String, name: String, format: TextFormat, language: String? = nil) {
+        show(text: text, name: name, format: format, language: language)
+        // Most files are laid out completely before they're first drawn, so the scroller is right from the start
+        // (at the width the text will have, for wrapped lines: the gutter may have changed with the line count).
+        layoutEditor()
+        (textView.layoutManager as? SelectionLayoutManager)?.layOutRemainingText(for: SelectionLayoutManager.firstLayoutSlice)
+    }
+
+    private func show(text: String, name: String, format: TextFormat, language: String?) {
         colorer?.close()
         colorer = nil
         hasDocument = true
@@ -269,11 +277,43 @@ final class EditorViewController: NSViewController, NSTextViewDelegate {
     func reload(text: String, format: TextFormat) {
         let sel = textView.selectedRange()
         let origin = scrollView.contentView.bounds.origin
-        load(text: text, name: fileName, format: format, language: languageOverride)
+        let top = topVisibleLine()
+        show(text: text, name: fileName, format: format, language: languageOverride)
         let length = textView.nsString.length
         textView.setSelectedRange(NSRange(location: min(sel.location, length), length: 0))
-        scrollView.contentView.scroll(to: origin)
-        scrollView.reflectScrolledClipView(scrollView.contentView)
+        scroll(toTop: top, x: origin.x)
+    }
+
+    /// Where the text is scrolled to, as text rather than as an offset: the line at the top of the view, the column
+    /// its topmost visible part starts at (not 0 in a wrapped line), and how far that part's top is above the view's.
+    /// Nil at the top of the text.
+    private func topVisibleLine() -> (line: Int, column: Int, offset: CGFloat)? {
+        let y = scrollView.contentView.bounds.minY - textView.textContainerOrigin.y
+        guard y > 0, textView.nsString.length > 0, let lm = textView.layoutManager, let tc = textView.textContainer else { return nil }
+        var glyphs = NSRange()
+        let rect = lm.lineFragmentRect(forGlyphAt: lm.glyphIndex(for: NSPoint(x: 0, y: y), in: tc), effectiveRange: &glyphs)
+        let character = lm.characterIndexForGlyph(at: glyphs.location)
+        let line = textView.lines.line(at: character)
+        return (line, character - textView.lines.start(ofLine: line), y - rect.minY)
+    }
+
+    /// Scrolls back to what `topVisibleLine` gave for an earlier text. A new text has no layout yet, so the same
+    /// offset isn't the same line in it; only the line itself is laid out here, and stays in place as the rest is.
+    private func scroll(toTop top: (line: Int, column: Int, offset: CGFloat)?, x: CGFloat) {
+        let clip = scrollView.contentView
+        var y: CGFloat = 0
+        let length = textView.nsString.length
+        if let top, length > 0, let lm = textView.layoutManager {
+            let line = textView.lines.range(ofLine: min(top.line, textView.lines.count - 1), length: length)
+            let character = min(line.location + min(top.column, line.length), length - 1)
+            (lm as? SelectionLayoutManager)?.willShowText(at: character)
+            lm.ensureLayout(forCharacterRange: NSRange(location: character, length: 1))
+            let rect = lm.lineFragmentRect(forGlyphAt: lm.glyphIndexForCharacter(at: character), effectiveRange: nil)
+            (lm as? SelectionLayoutManager)?.fitTextView()
+            y = min(rect.minY + textView.textContainerOrigin.y + top.offset, textView.frame.height - clip.bounds.height)
+        }
+        clip.scroll(to: NSPoint(x: x, y: max(0, y)))
+        scrollView.reflectScrolledClipView(clip)
     }
 
     /// The edited text is gone (no file shown): whoever shows the edited state must hear about it.
@@ -480,6 +520,7 @@ final class EditorViewController: NSViewController, NSTextViewDelegate {
     /// Scrolls `range` into view, centring it vertically when it is off screen.
     func reveal(_ range: NSRange) {
         guard let lm = textView.layoutManager, let tc = textView.textContainer else { return }
+        (lm as? SelectionLayoutManager)?.willShowText(at: NSMaxRange(range))
         lm.ensureLayout(forCharacterRange: range)
         let glyphs = lm.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
         let rect = lm.boundingRect(forGlyphRange: glyphs, in: tc).offsetBy(dx: textView.textContainerOrigin.x, dy: textView.textContainerOrigin.y)
